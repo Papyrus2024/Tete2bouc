@@ -1,0 +1,6 @@
+numpy
+opencv-python-headless
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+insightface==0.7.3
+fastrtc==0.0.34
+gradio==5.50.0

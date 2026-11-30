@@ -1,0 +1,5 @@
+turn.env
+.models_path
+models/
+*.part
+__pycache__/
