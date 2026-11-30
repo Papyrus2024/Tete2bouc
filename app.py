@@ -1,5 +1,6 @@
-# Santa Live v6 - face swap + voix en direct (WebRTC), enregistrement, live RTMP
-import os, time, queue, asyncio, subprocess, threading
+# Santa Live v6.1 - face swap + voix en direct (WebRTC), enregistrement, live RTMP
+import os, time, queue, asyncio, subprocess, threading, atexit, warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
 import numpy as np
 import cv2
 import gradio as gr
@@ -186,6 +187,7 @@ class FFSink:
                "-af", "aresample=async=1"] + out_args
         self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         self.vq, self.aq = queue.Queue(maxsize=60), queue.Queue(maxsize=500)
+        self.last = time.time()
         threading.Thread(target=self._video, daemon=True).start()
         threading.Thread(target=self._audio, daemon=True).start()
 
@@ -212,6 +214,7 @@ class FFSink:
         return self.proc.poll() is None
 
     def video(self, bgr):
+        self.last = time.time()
         if bgr.shape[1] != self.w or bgr.shape[0] != self.h:
             bgr = cv2.resize(bgr, (self.w, self.h))
         try:
@@ -225,9 +228,16 @@ class FFSink:
         except queue.Full:
             pass
 
-    def close(self, msg):
+    def close(self, msg, block=False):
         self.vq.put(None)
         self.aq.put(None)
+        if block:
+            try:
+                self.proc.wait(timeout=15)
+            except Exception:
+                self.proc.kill()
+            print(msg, flush=True)
+            return
         def wait():
             self.proc.wait()
             try:
@@ -244,7 +254,8 @@ def update_sinks(bgr, rec_on, live_on, url):
         path = os.path.join(REC_DIR, time.strftime("santa_%Y%m%d_%H%M%S.mp4"))
         SINK["rec"] = FFSink(w // 2 * 2, h // 2 * 2,
                              ["-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", path], "rec")
+                              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+                              "-movflags", "+frag_keyframe+empty_moov+default_base_moof", path], "rec")
         SINK["rec"].path = path
         print("Enregistrement demarre :", path, flush=True)
     if not rec_on and SINK["rec"] is not None:
@@ -267,6 +278,30 @@ def update_sinks(bgr, rec_on, live_on, url):
         SINK["rec"].video(bgr)
     if SINK["live"] is not None:
         SINK["live"].video(fit(bgr, LIVE_W, LIVE_H))
+
+
+def _watchdog():
+    """Ferme enregistrement/live si plus aucune image n'arrive (onglet ferme, coupure)."""
+    while True:
+        time.sleep(2)
+        for k in ("rec", "live"):
+            sk = SINK[k]
+            if sk is not None and time.time() - sk.last > 4:
+                SINK[k] = None
+                p = getattr(sk, "path", "")
+                sk.close(f"Plus d'image : {k} ferme automatiquement {p}")
+
+
+def _shutdown():
+    for k in ("rec", "live"):
+        sk = SINK[k]
+        if sk is not None:
+            SINK[k] = None
+            sk.close(f"Arret : {k} finalise {getattr(sk, 'path', '')}", block=True)
+
+
+threading.Thread(target=_watchdog, daemon=True).start()
+atexit.register(_shutdown)
 
 
 # ---------- Interface ----------
