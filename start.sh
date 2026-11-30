@@ -14,6 +14,10 @@ if [ -n "${PUBLIC_KEY:-}" ] && command -v sshd >/dev/null && ! pgrep -x sshd >/d
   chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys
   ssh-keygen -A >/dev/null 2>&1; /usr/sbin/sshd
 fi
+# Arrete une ancienne instance encore active (sinon : "Cannot find empty port 7860")
+if pkill -f "$APP/app.py" 2>/dev/null || pkill -f -x "python3? (v[0-9]|santa_live[_v0-9]*)\.py" 2>/dev/null; then
+  echo "Ancienne instance arretee." ; sleep 3
+fi
 PY=python3
 [ -x /root/santa-venv/bin/python ] && PY=/root/santa-venv/bin/python
 cd "$APP"
