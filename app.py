@@ -1,4 +1,4 @@
-# Santa Live v6.1 - face swap + voix en direct (WebRTC), enregistrement, live RTMP
+# Santa Live v6.2 - face swap + voix en direct (WebRTC), enregistrement, live RTMP
 import os, time, queue, asyncio, subprocess, threading, atexit, warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 import numpy as np
@@ -185,7 +185,7 @@ class FFSink:
                "-thread_queue_size", "512", "-use_wallclock_as_timestamps", "1",
                "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", self.fifo,
                "-af", "aresample=async=1"] + out_args
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, preexec_fn=lambda: os.nice(10))
         self.vq, self.aq = queue.Queue(maxsize=60), queue.Queue(maxsize=500)
         self.last = time.time()
         threading.Thread(target=self._video, daemon=True).start()
@@ -253,7 +253,7 @@ def update_sinks(bgr, rec_on, live_on, url):
         h, w = bgr.shape[:2]
         path = os.path.join(REC_DIR, time.strftime("santa_%Y%m%d_%H%M%S.mp4"))
         SINK["rec"] = FFSink(w // 2 * 2, h // 2 * 2,
-                             ["-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                             ["-r", "30", "-c:v", "libx264", "-preset", "superfast", "-crf", "20", "-threads", "2",
                               "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
                               "-movflags", "+frag_keyframe+empty_moov+default_base_moof", path], "rec")
         SINK["rec"].path = path
@@ -265,7 +265,7 @@ def update_sinks(bgr, rec_on, live_on, url):
     url = (url or "").strip()
     if live_on and url and SINK["live"] is None:
         SINK["live"] = FFSink(LIVE_W, LIVE_H,
-                              ["-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+                              ["-r", "30", "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency", "-threads", "2",
                                "-pix_fmt", "yuv420p", "-g", "60", "-b:v", "4000k", "-maxrate", "4000k",
                                "-bufsize", "8000k", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
                                "-f", "flv", url], "live")
@@ -325,6 +325,9 @@ class SantaHandler(AsyncAudioVideoStreamHandler):
         self.aout = asyncio.Queue(maxsize=50)
         self.shifter = PitchShifter()
         self.last_fetch = 0.0
+        self.latest = None
+        self.new = asyncio.Event()
+        self.worker = None
 
     def copy(self):
         return SantaHandler()
@@ -360,6 +363,7 @@ class SantaHandler(AsyncAudioVideoStreamHandler):
         return await self.aout.get()
 
     async def video_receive(self, frame):
+        """Ne fait que garder la derniere image : jamais de file d'attente qui s'accumule."""
         now = time.time()
         if now - self.last_fetch > 1.0:
             self.last_fetch = now
@@ -367,16 +371,36 @@ class SantaHandler(AsyncAudioVideoStreamHandler):
                 await self.fetch_args()
             except Exception:
                 pass
-        await asyncio.to_thread(load_source, self.arg(1))
-        try:
-            width = QUALITY.get(int(self.arg(4, 2)), 640)
-        except (TypeError, ValueError):
-            width = 640
-        bgr = await asyncio.to_thread(process, frame, width, bool(self.arg(5, False)))
-        update_sinks(bgr, bool(self.arg(6, False)), bool(self.arg(7, False)), self.arg(8, ""))
-        if self.vout.full():
-            self.vout.get_nowait()
-        self.vout.put_nowait(bgr)
+        self.latest = frame
+        self.new.set()
+        if self.worker is None or self.worker.done():
+            self.worker = asyncio.create_task(self._work())
+
+    async def _work(self):
+        """Traite toujours l'image la plus recente ; les images en retard sont sautees."""
+        while True:
+            await self.new.wait()
+            self.new.clear()
+            frame, self.latest = self.latest, None
+            if frame is None:
+                continue
+            try:
+                await asyncio.to_thread(load_source, self.arg(1))
+                try:
+                    width = QUALITY.get(int(self.arg(4, 2)), 640)
+                except (TypeError, ValueError):
+                    width = 640
+                bgr = await asyncio.to_thread(process, frame, width, bool(self.arg(5, False)))
+                update_sinks(bgr, bool(self.arg(6, False)), bool(self.arg(7, False)), self.arg(8, ""))
+                if self.vout.full():
+                    self.vout.get_nowait()
+                self.vout.put_nowait(bgr)
+            except Exception as e:
+                print("Erreur traitement image :", e, flush=True)
+
+    def shutdown(self):
+        if self.worker is not None:
+            self.worker.cancel()
 
     async def video_emit(self):
         return await self.vout.get()
